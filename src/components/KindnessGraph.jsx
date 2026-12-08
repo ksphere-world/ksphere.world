@@ -59,7 +59,7 @@ export default function KindnessGraph({
   const containerRef = useRef(null);
   const fgRef = useRef();
   const hasFittedOnce = useRef(false);
-  const [dimensions, setDimensions] = useState({ width: 800, height: 400 });
+  const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
   const [processedData, setProcessedData] = useState(null);
   const [hoverNode, setHoverNode] = useState(null);
   const [hoverLink, setHoverLink] = useState(null);
@@ -116,17 +116,32 @@ export default function KindnessGraph({
   }, [focusTarget, processedData]);
 
   useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
     const updateDimensions = () => {
-      if (containerRef.current) {
-        setDimensions({
-          width: containerRef.current.offsetWidth,
-          height: containerRef.current.offsetHeight
+      const w = el.offsetWidth;
+      const h = el.offsetHeight;
+      if (w > 0 && h > 0) {
+        setDimensions((prev) => {
+          if (prev.width === w && prev.height === h) return prev;
+          return { width: w, height: h };
         });
       }
     };
-    window.addEventListener('resize', updateDimensions);
+
     updateDimensions();
-    return () => window.removeEventListener('resize', updateDimensions);
+
+    let ro;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateDimensions);
+      ro.observe(el);
+    }
+    window.addEventListener('resize', updateDimensions);
+    return () => {
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', updateDimensions);
+    };
   }, []);
 
   // Pure Geometry Coordinate-Tracking Hit Test + Smooth Drag (handles desktop & mobile cleanly)
@@ -292,7 +307,7 @@ export default function KindnessGraph({
       container.removeEventListener('touchmove', handlePointerMove, opts);
       container.removeEventListener('touchend', handlePointerUp, opts);
     };
-  }, [processedData, onNodeClick, onLinkClick, onBackgroundClick]);
+  }, [processedData, dimensions.width, dimensions.height, onNodeClick, onLinkClick, onBackgroundClick]);
 
   // Merge updated data into existing D3 physics pointers without scattering positions
   useEffect(() => {
@@ -371,11 +386,11 @@ export default function KindnessGraph({
   }, [data]);
 
   useEffect(() => {
-    if (fgRef.current) {
+    if (fgRef.current && dimensions.width > 0 && dimensions.height > 0) {
       fgRef.current.d3Force('charge').strength(-750).distanceMax(500);
       fgRef.current.d3Force('link').distance(125);
     }
-  }, [processedData]);
+  }, [processedData, dimensions.width, dimensions.height]);
 
   // Topic & focus matching helpers
   const activeNodeFocus = hoverNode?.id || highlightedNodeId;
@@ -399,7 +414,7 @@ export default function KindnessGraph({
 
   return (
     <div ref={containerRef} className="w-full h-full rounded-3xl flex items-center justify-center bg-transparent relative">
-      {processedData ? (
+      {processedData && dimensions.width > 0 && dimensions.height > 0 ? (
         <ForceGraph2D
           ref={fgRef}
           width={dimensions.width}

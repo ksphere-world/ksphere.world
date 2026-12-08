@@ -1,13 +1,30 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.never-dark, .never-dark *));
 
-/* Force browsers (Chrome/Samsung/Brave Android Auto-Dark) to NEVER invert our light UI */
+/* Lock light theme across Chrome, Brave, Samsung Internet, MIUI, Edge, Safari, and Dark Reader */
 :root,
 html,
-body {
+body,
+#root {
   color-scheme: only light;
   forced-color-adjust: none;
   background-color: #fdfbf7;
+  background-image: linear-gradient(#fdfbf7, #fdfbf7);
   color: #0f172a;
+}
+
+/* Explicit dark-mode media block signals mobile browsers' Auto-Dark heuristics NOT to auto-invert */
+@media (prefers-color-scheme: dark) {
+  :root,
+  html,
+  body,
+  #root {
+    color-scheme: only light !important;
+    forced-color-adjust: none !important;
+    background-color: #fdfbf7 !important;
+    background-image: linear-gradient(#fdfbf7, #fdfbf7) !important;
+    color: #0f172a !important;
+  }
 }
 
 ::selection {
