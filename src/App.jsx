@@ -67,7 +67,7 @@ function BrawlButton({
   const content = (
     <div
       style={{ transform: 'skewX(8deg)' }}
-      className="px-2 py-1.5 sm:px-3.5 sm:py-1.5 flex items-center gap-1 sm:gap-1.5 text-[10px] sm:text-[13px] font-black uppercase tracking-wider"
+      className="px-2.5 py-1.5 sm:px-3.5 sm:py-1.5 flex items-center gap-1 sm:gap-1.5 text-[11px] sm:text-[13px] font-black uppercase tracking-wider"
     >
       {icon && <span className="drop-shadow-md text-sm sm:text-base">{icon}</span>}
       <span style={textStyle} className={hideTextOnMobile ? 'hidden sm:inline-block' : 'inline-block'}>
@@ -88,7 +88,7 @@ function BrawlButton({
 
   if (isLink) {
     return (
-      <Link to={to} className={baseClasses} style={buttonStyle}>
+      <Link to={to} className={baseClasses} style={buttonStyle} onClick={onClick}>
         {content}
         {badgeEl}
       </Link>
@@ -151,13 +151,17 @@ function App() {
   const [showSplash, setShowSplash] = useState(true);
   const [isFadingSplash, setIsFadingSplash] = useState(false);
 
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [mobilePane, setMobilePane] = useState('threads'); // 'threads' | 'graph' on small screens
+  const [desktopShowThreads, setDesktopShowThreads] = useState(true); // Default open on Windows/desktop!
+  const [focusedThreadKey, setFocusedThreadKey] = useState(null);
+
   const [showSettings, setShowSettings] = useState(false);
   const [showTutorial, setShowTutorial] = useState(false);
   const [showNodeManager, setShowNodeManager] = useState(false);
   const [initialClaimTag, setInitialClaimTag] = useState('');
   const [showRequests, setShowRequests] = useState(false);
   const [showLeaderboard, setShowLeaderboard] = useState(false);
-  const [showFeed, setShowFeed] = useState(false);
   const [selectedNode, setSelectedNode] = useState(null);
   const [nodeMenu, setNodeMenu] = useState(null);
   const [linkPopup, setLinkPopup] = useState(null);
@@ -181,16 +185,17 @@ function App() {
   const ensuringUsersRef = useRef(new Set());
   const interactTimeout = useRef(null);
   const handledUrlParamsRef = useRef(false);
+  const lastFetchRef = useRef(0);
 
   const showToast = useCallback((text) => {
     setToastMsg(text);
-    setTimeout(() => setToastMsg((curr) => (curr === text ? '' : curr)), 3200);
+    setTimeout(() => setToastMsg((curr) => (curr === text ? '' : curr)), 4000);
   }, []);
 
-  // Fast non-blocking splash screen
+  // Fast splash screen
   useEffect(() => {
-    const t1 = setTimeout(() => setIsFadingSplash(true), 450);
-    const t2 = setTimeout(() => setShowSplash(false), 750);
+    const t1 = setTimeout(() => setIsFadingSplash(true), 400);
+    const t2 = setTimeout(() => setShowSplash(false), 700);
     return () => {
       clearTimeout(t1);
       clearTimeout(t2);
@@ -207,6 +212,20 @@ function App() {
     document.addEventListener('click', handleGlobalClick, { capture: true });
     return () => document.removeEventListener('click', handleGlobalClick, { capture: true });
   }, []);
+
+  // Surface any OAuth redirect error cleanly
+  useEffect(() => {
+    const searchParams = new URLSearchParams(window.location.search);
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const errDesc =
+      searchParams.get('error_description') ||
+      hashParams.get('error_description') ||
+      searchParams.get('error') ||
+      hashParams.get('error');
+    if (errDesc) {
+      queueMicrotask(() => showToast(`⚠️ Sign-in issue: ${errDesc}`));
+    }
+  }, [showToast]);
 
   const handleMapInteractionStart = () => {
     if (window.innerWidth >= 768) return;
@@ -253,8 +272,9 @@ function App() {
     return { x: window.innerWidth / 2, y: window.innerHeight / 2 };
   };
 
-  // Fetch complete live graph + reactions + follows + Reddit-style thread comments
+  // Pure REST fetch (ZERO Supabase Realtime WebSockets used — free-tier safe!)
   const fetchGlobalGraph = useCallback(async () => {
+    lastFetchRef.current = Date.now();
     const [
       { data: dbNodes, error: nodesError },
       { data: dbLinks, error: linksError },
@@ -331,7 +351,6 @@ function App() {
         helpCounts[l.source] = (helpCounts[l.source] || 0) + (l.helps_count || 1);
       });
 
-      // Compute pending link requests targeting current user's nodes
       if (activeUserId) {
         const myOwnedIds = new Set(
           dbNodes
@@ -419,6 +438,7 @@ function App() {
             customColor: l.custom_color,
             helpsCount: l.helps_count || 1,
             comment: l.comment || '',
+            imageUrl: l.image_url || '',
             topic: l.topic || 'general',
             createdAt: l.created_at,
             commentCount: (groupedComments[key] || []).length,
@@ -433,7 +453,7 @@ function App() {
     }
   }, []);
 
-  // Race-condition-proof primary node initializer (single-flight lock per userId)
+  // Single-flight primary node creation with collision retry
   const ensurePrimaryNode = useCallback(
     async (userSession) => {
       const userId = userSession?.user?.id;
@@ -454,23 +474,28 @@ function App() {
             userSession.user.email?.split('@')[0] ||
             'KIND';
           const cleanName = rawName.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().substring(0, 10) || 'MEMBER';
-          const primaryTag = `${cleanName}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-          const { error: insErr } = await supabase.from('nodes').insert({
-            id: primaryTag,
-            user_id: userId,
-            created_by: userId,
-            shape: 'circle',
-            type: 'image',
-            value:
-              userSession.user.user_metadata?.avatar_url ||
-              `https://api.dicebear.com/9.x/adventurer/svg?seed=${userId}`,
-            socials: userSession.user.user_metadata?.socials || {},
-            is_claimed: true
-          });
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const suffix = Math.floor(1000 + Math.random() * 9000);
+            const primaryTag = `${cleanName}-${suffix}`;
+            const { error: insErr } = await supabase.from('nodes').insert({
+              id: primaryTag,
+              user_id: userId,
+              created_by: userId,
+              shape: 'circle',
+              type: 'image',
+              value:
+                userSession.user.user_metadata?.avatar_url ||
+                `https://api.dicebear.com/9.x/adventurer/svg?seed=${userId}`,
+              socials: userSession.user.user_metadata?.socials || {},
+              is_claimed: true
+            });
 
-          if (!insErr || insErr.code === '23505') {
-            fetchGlobalGraph();
+            if (!insErr) {
+              fetchGlobalGraph();
+              break;
+            }
+            if (insErr.code !== '23505') break;
           }
         }
       } finally {
@@ -503,19 +528,18 @@ function App() {
       if (isMounted) fetchGlobalGraph();
     });
 
-    const channel = supabase
-      .channel('schema-db-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'nodes' }, () => fetchGlobalGraph())
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'links' }, () => fetchGlobalGraph())
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'link_comments' }, () => fetchGlobalGraph())
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'link_reactions' }, () => fetchGlobalGraph())
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'node_reactions' }, () => fetchGlobalGraph())
-      .subscribe();
+    // Refresh lightly when user returns to browser tab after > 30s (no WebSockets!)
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastFetchRef.current > 30000) {
+        fetchGlobalGraph();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
       isMounted = false;
       authSub.unsubscribe();
-      supabase.removeChannel(channel);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [ensurePrimaryNode, fetchGlobalGraph]);
 
@@ -543,6 +567,7 @@ function App() {
       const found = globalGraph.nodes.find((n) => n.id === cleanNode);
       if (found) {
         queueMicrotask(() => {
+          setMobilePane('graph');
           setFocusTarget({ type: 'node', id: cleanNode, ts: Date.now() });
           setSelectedNode(found);
         });
@@ -551,6 +576,7 @@ function App() {
   }, [globalGraph.nodes, session, showToast]);
 
   const handleGoogleLogin = async () => {
+    setMobileMenuOpen(false);
     await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: { redirectTo: window.location.origin }
@@ -558,11 +584,11 @@ function App() {
   };
 
   const handleLogout = async () => {
+    setMobileMenuOpen(false);
     await supabase.auth.signOut();
     showToast('👋 Signed out cleanly');
   };
 
-  // Computed metrics
   const totalNodes = globalGraph.nodes.filter((n) => !n.ghost).length;
   const totalConnections = globalGraph.links.length;
   const targetsSet = new Set(
@@ -602,12 +628,14 @@ function App() {
   };
 
   const handleFlyToNode = useCallback((nodeId) => {
+    setMobilePane('graph');
     setFocusTarget({ type: 'node', id: nodeId, ts: Date.now() });
     setNodeMenu(null);
     setLinkPopup(null);
   }, []);
 
   const handleFlyToLink = useCallback((source, target) => {
+    setMobilePane('graph');
     setFocusTarget({ type: 'link', source, target, ts: Date.now() });
     setNodeMenu(null);
     setLinkPopup(null);
@@ -802,20 +830,20 @@ function App() {
         }`}
       >
         <span className="text-3xl mb-1">{item.icon}</span>
-        <span className="text-[9px] uppercase font-black mb-2 text-center leading-tight h-6 flex items-center">
+        <span className="text-[9px] uppercase font-black mb-2 text-center leading-tight h-6 flex items-center text-black">
           {item.label}
         </span>
 
         {!isOwned ? (
-          <span className="bg-yellow-300 border-2 border-black rounded-lg px-2 py-0.5 text-[10px] font-black">
+          <span className="bg-yellow-300 border-2 border-black rounded-lg px-2 py-0.5 text-[10px] font-black text-black">
             🪙 {item.price}
           </span>
         ) : isEquipped ? (
-          <span className="bg-lime-400 border-2 border-black rounded-lg px-2 py-0.5 text-[9px] font-black uppercase">
+          <span className="bg-lime-400 border-2 border-black rounded-lg px-2 py-0.5 text-[9px] font-black uppercase text-black">
             Equipped
           </span>
         ) : (
-          <span className="bg-slate-200 border-2 border-black rounded-lg px-2 py-0.5 text-[9px] font-black uppercase text-slate-600">
+          <span className="bg-slate-200 border-2 border-black rounded-lg px-2 py-0.5 text-[9px] font-black uppercase text-slate-700">
             Equip
           </span>
         )}
@@ -867,10 +895,10 @@ function App() {
 
   return (
     <Router>
-      <div className="min-h-screen h-screen overflow-hidden font-sans text-slate-900 flex flex-col selection:bg-pink-400 selection:text-white">
+      <div className="min-h-screen h-screen overflow-hidden font-sans text-slate-900 bg-[#fdfbf7] flex flex-col selection:bg-pink-400 selection:text-white">
         {/* TOAST */}
         {toastMsg && (
-          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[90] bg-black text-white border-4 border-yellow-400 px-5 py-2.5 rounded-2xl font-black text-xs sm:text-sm uppercase tracking-wider shadow-[6px_6px_0px_rgba(0,0,0,0.4)] pointer-events-none animate-in fade-in slide-in-from-bottom-4">
+          <div className="fixed bottom-16 md:bottom-5 left-1/2 -translate-x-1/2 z-[90] bg-black text-white border-4 border-yellow-400 px-5 py-2.5 rounded-2xl font-black text-xs sm:text-sm uppercase tracking-wider shadow-[6px_6px_0px_rgba(0,0,0,0.4)] pointer-events-none max-w-[92vw] text-center">
             {toastMsg}
           </div>
         )}
@@ -896,11 +924,11 @@ function App() {
               >
                 ✖
               </button>
-              <h3 className="text-2xl font-black uppercase mb-4">Unlock Item?</h3>
+              <h3 className="text-2xl font-black uppercase mb-4 text-black">Unlock Item?</h3>
               <div className="bg-cyan-50 border-4 border-black rounded-2xl p-5 mb-5 flex flex-col items-center">
                 <div className="text-5xl mb-2">{confirmPurchase.item.icon}</div>
-                <div className="font-black uppercase text-lg">{confirmPurchase.item.label}</div>
-                <div className="mt-3 inline-flex items-center gap-1.5 bg-yellow-300 px-4 py-1.5 border-3 border-black rounded-xl font-black text-lg">
+                <div className="font-black uppercase text-lg text-black">{confirmPurchase.item.label}</div>
+                <div className="mt-3 inline-flex items-center gap-1.5 bg-yellow-300 px-4 py-1.5 border-3 border-black rounded-xl font-black text-lg text-black">
                   🪙 {confirmPurchase.item.price}
                 </div>
               </div>
@@ -908,13 +936,13 @@ function App() {
                 <div className="flex gap-3">
                   <button
                     onClick={() => setConfirmPurchase(null)}
-                    className="flex-1 py-3 font-black uppercase rounded-xl border-4 border-black bg-slate-200 cursor-pointer"
+                    className="flex-1 py-3 font-black uppercase rounded-xl border-4 border-black bg-slate-200 text-black cursor-pointer"
                   >
                     Cancel
                   </button>
                   <button
                     onClick={executePurchase}
-                    className="flex-1 py-3 font-black uppercase rounded-xl border-4 border-black bg-lime-400 hover:bg-lime-300 cursor-pointer"
+                    className="flex-1 py-3 font-black uppercase rounded-xl border-4 border-black bg-lime-400 hover:bg-lime-300 text-black cursor-pointer"
                   >
                     Unlock 🚀
                   </button>
@@ -981,31 +1009,13 @@ function App() {
           />
         )}
 
-        {/* REDDIT-STYLE FEED DRAWER */}
-        <FeedDrawer
-          isOpen={showFeed}
-          onClose={() => setShowFeed(false)}
-          nodes={globalGraph.nodes}
-          links={globalGraph.links}
-          commentsByLink={commentsByLink}
-          activeTopic={activeTopic}
-          onSelectTopic={setActiveTopic}
-          onFlyToLink={handleFlyToLink}
-          onFlyToNode={handleFlyToNode}
-          onOpenProfile={(n) => setSelectedNode(n)}
-          onReactLink={handleReactLink}
-          onAddComment={handleAddComment}
-          session={session}
-          onRequireAuth={handleGoogleLogin}
-        />
-
         {/* NODE POPUP */}
         {nodeMenu && (
           <div
             style={{ top: nodeMenu.y, left: nodeMenu.x }}
             className="fixed z-50 transform -translate-x-1/2 -translate-y-[108%] pointer-events-auto animate-in fade-in zoom-in duration-150"
           >
-            <div className="bg-white border-4 border-black rounded-2xl p-3 shadow-[6px_6px_0px_#000] flex flex-col gap-2 min-w-[185px] relative">
+            <div className="bg-white border-4 border-black rounded-2xl p-3 shadow-[6px_6px_0px_#000] flex flex-col gap-2 min-w-[185px] relative text-black">
               <button
                 onClick={() => setNodeMenu(null)}
                 className="absolute -top-3 -right-3 bg-red-400 text-black border-2 border-black rounded-full w-7 h-7 flex items-center justify-center font-black text-xs shadow-[2px_2px_0px_#000] z-10 cursor-pointer"
@@ -1111,7 +1121,7 @@ function App() {
             style={{ top: linkPopup.y, left: linkPopup.x }}
             className="fixed z-50 transform -translate-x-1/2 -translate-y-[108%] pointer-events-auto animate-in fade-in zoom-in duration-150"
           >
-            <div className="bg-white border-4 border-black rounded-2xl p-3 shadow-[6px_6px_0px_#000] flex flex-col gap-2 min-w-[220px] max-w-[270px] relative">
+            <div className="bg-white border-4 border-black rounded-2xl p-3 shadow-[6px_6px_0px_#000] flex flex-col gap-2 min-w-[220px] max-w-[270px] relative text-black">
               <button
                 onClick={() => setLinkPopup(null)}
                 className="absolute -top-3 -right-3 bg-red-400 text-black border-2 border-black rounded-full w-7 h-7 flex items-center justify-center font-black text-xs shadow-[2px_2px_0px_#000] z-10 cursor-pointer"
@@ -1133,6 +1143,14 @@ function App() {
                 {linkPopup.link.comment ? `"${linkPopup.link.comment}"` : 'Passed kindness forward!'}
               </div>
 
+              {linkPopup.link.imageUrl && (
+                <img
+                  src={linkPopup.link.imageUrl}
+                  alt="Deed attachment"
+                  className="w-full max-h-32 object-cover rounded-lg border-2 border-black"
+                />
+              )}
+
               <div className="flex justify-center gap-2 items-center border-t-2 border-black border-dashed pt-2">
                 {['🥺', '❤️', '👏', '🏆'].map((emoji) => (
                   <button
@@ -1150,12 +1168,15 @@ function App() {
 
               <button
                 onClick={() => {
+                  const key = `${activeLinkSource}|${activeLinkTarget}`;
+                  setFocusedThreadKey(key);
                   setLinkPopup(null);
-                  setShowFeed(true);
+                  setDesktopShowThreads(true);
+                  setMobilePane('threads');
                 }}
                 className="w-full bg-cyan-300 hover:bg-cyan-200 border-2 border-black rounded-lg py-1.5 text-[10px] font-black uppercase cursor-pointer shadow-[2px_2px_0px_#000]"
               >
-                💬 View Thread ({(commentsByLink[`${activeLinkSource}|${activeLinkTarget}`] || []).length})
+                💬 Open Thread ({(commentsByLink[`${activeLinkSource}|${activeLinkTarget}`] || []).length})
               </button>
             </div>
           </div>
@@ -1164,7 +1185,7 @@ function App() {
         {/* DAILY QUEST MODAL */}
         {showQuestModal && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 pointer-events-auto">
-            <div className="bg-yellow-400 border-4 border-black p-6 sm:p-8 rounded-3xl shadow-[10px_10px_0px_#000] w-full max-w-sm text-center relative">
+            <div className="bg-yellow-400 border-4 border-black p-6 sm:p-8 rounded-3xl shadow-[10px_10px_0px_#000] w-full max-w-sm text-center relative text-black">
               <button
                 onClick={() => setShowQuestModal(false)}
                 className="absolute -top-3 -right-3 bg-red-400 text-black border-4 border-black rounded-full w-10 h-10 flex items-center justify-center font-black text-xl shadow-[4px_4px_0px_#000] cursor-pointer"
@@ -1193,7 +1214,7 @@ function App() {
                 <div className="bg-yellow-400 border-4 border-black rounded-2xl px-5 py-2 shadow-[6px_6px_0px_#000] -rotate-2">
                   <h2 className="text-black font-black uppercase text-xl sm:text-2xl tracking-widest">🛒 K-Shop</h2>
                 </div>
-                <div className="bg-white border-4 border-black rounded-2xl px-5 py-2 shadow-[6px_6px_0px_#000] rotate-2 flex items-center gap-1.5">
+                <div className="bg-white border-4 border-black rounded-2xl px-5 py-2 shadow-[6px_6px_0px_#000] rotate-2 flex items-center gap-1.5 text-black">
                   🪙 <span className="text-lime-600 font-black text-xl">{myPrimaryNode?.coins || 0}</span>
                 </div>
               </div>
@@ -1213,7 +1234,7 @@ function App() {
                     key={tab.id}
                     onClick={() => setShopTab(tab.id)}
                     style={{ transform: 'skewX(-5deg)' }}
-                    className={`w-16 sm:w-20 shrink-0 flex flex-col items-center justify-center py-2 border-4 border-black shadow-[4px_4px_0px_#000] transition-transform snap-start cursor-pointer ${
+                    className={`w-16 sm:w-20 shrink-0 flex flex-col items-center justify-center py-2 border-4 border-black shadow-[4px_4px_0px_#000] transition-transform snap-start cursor-pointer text-black ${
                       shopTab === tab.id ? 'bg-cyan-400 -translate-y-2' : 'bg-slate-200 hover:bg-slate-100'
                     }`}
                   >
@@ -1273,10 +1294,10 @@ function App() {
 
                   {shopTab === 'verified' && (
                     <div className="flex items-center justify-center h-full pt-4">
-                      <div className="bg-blue-50 border-4 border-black rounded-2xl p-6 shadow-[6px_6px_0px_#000] w-full max-w-md text-center">
+                      <div className="bg-blue-50 border-4 border-black rounded-2xl p-6 shadow-[6px_6px_0px_#000] w-full max-w-md text-center text-black">
                         <div className="text-5xl mb-3">💎</div>
                         <h3 className="font-black text-2xl uppercase mb-2">Verified Badge</h3>
-                        <p className="text-xs font-bold text-slate-500 uppercase mb-5">
+                        <p className="text-xs font-bold text-slate-600 uppercase mb-5">
                           Equip this badge to stand out on the map!
                         </p>
                         <button
@@ -1323,7 +1344,7 @@ function App() {
                         {COIN_PACKS.map((pack) => (
                           <div
                             key={pack.id}
-                            className="bg-gradient-to-b from-yellow-50 to-yellow-200 border-4 border-black rounded-2xl p-5 shadow-[6px_6px_0px_#000] text-center flex flex-col items-center justify-between"
+                            className="bg-gradient-to-b from-yellow-50 to-yellow-200 border-4 border-black rounded-2xl p-5 shadow-[6px_6px_0px_#000] text-center flex flex-col items-center justify-between text-black"
                           >
                             <span className="text-4xl mb-2">💰</span>
                             <h3 className="font-black uppercase text-sm mb-1">{pack.label}</h3>
@@ -1349,330 +1370,473 @@ function App() {
         )}
 
         {/* NAVBAR */}
-        <nav className="flex flex-wrap justify-between items-center py-2 px-3 sm:py-2.5 sm:px-5 bg-[#fdfbf7]/95 backdrop-blur-md border-b-2 sm:border-b-4 border-black sticky top-0 z-40 gap-2 pointer-events-auto w-full shrink-0">
-          <div className="flex items-center gap-2 sm:gap-3">
-            <Link to="/" className="hover:scale-105 transition-transform shrink-0 flex items-center">
-              <img
-                src="/logo.png"
-                alt="KSPHERE WORLD"
-                className="h-8 sm:h-11 md:h-12 w-auto object-contain drop-shadow-[2px_2px_0px_#000]"
-              />
-            </Link>
+        <header className="sticky top-0 z-40 w-full shrink-0 bg-[#fdfbf7] border-b-2 sm:border-b-4 border-black pointer-events-auto">
+          <div className="flex items-center justify-between py-2 px-3 sm:py-2.5 sm:px-5 gap-2">
+            {/* LEFT: LOGO + DESKTOP THREADS/RANKS */}
+            <div className="flex items-center gap-2 sm:gap-3">
+              <Link
+                to="/"
+                onClick={() => setMobileMenuOpen(false)}
+                className="hover:scale-105 transition-transform shrink-0 flex items-center"
+              >
+                <img
+                  src="/logo.png"
+                  alt="KSPHERE WORLD"
+                  className="h-9 sm:h-11 md:h-12 w-auto object-contain drop-shadow-[2px_2px_0px_#000]"
+                />
+              </Link>
 
-            <BrawlButton
-              icon="📰"
-              text={`Feed (${totalConnections})`}
-              colorScheme="yellow"
-              onClick={() => setShowFeed((v) => !v)}
-              hideTextOnMobile={false}
-            />
-            <BrawlButton
-              icon="🏆"
-              text="Ranks"
-              colorScheme="purple"
-              onClick={() => setShowLeaderboard(true)}
-              hideTextOnMobile={true}
+              <div className="hidden md:flex items-center gap-2">
+                <BrawlButton
+                  icon="📰"
+                  text={desktopShowThreads ? `Threads (${totalConnections})` : `Show Threads (${totalConnections})`}
+                  colorScheme="yellow"
+                  onClick={() => setDesktopShowThreads((v) => !v)}
+                />
+                <BrawlButton
+                  icon="🏆"
+                  text="Ranks"
+                  colorScheme="purple"
+                  onClick={() => setShowLeaderboard(true)}
+                />
+              </div>
+            </div>
+
+            {/* DESKTOP RIGHT BUTTONS (Unchanged clean Brawl layout) */}
+            <div className="hidden md:flex flex-wrap items-center justify-end gap-2 ml-auto">
+              {isAuthLoading ? (
+                <div className="w-5 h-5 border-[3px] border-black border-t-transparent rounded-full animate-spin" />
+              ) : session ? (
+                <>
+                  <BrawlButton icon="⚙️" text="Settings" colorScheme="blue" onClick={() => setShowSettings(true)} />
+                  <BrawlButton
+                    icon="🔔"
+                    text="Requests"
+                    colorScheme="pink"
+                    onClick={() => setShowRequests(true)}
+                    badge={pendingRequestsCount}
+                  />
+                  <BrawlButton icon="🛒" text="K-Shop" colorScheme="yellow" onClick={() => setShowShopModal(true)} />
+                  <BrawlButton icon="🧩" text="Nodes" colorScheme="purple" onClick={() => setShowNodeManager(true)} />
+                  <BrawlButton icon="🚪" text="Logout" colorScheme="dark" onClick={handleLogout} />
+                </>
+              ) : (
+                <BrawlButton text="Sign In" colorScheme="white" onClick={handleGoogleLogin} />
+              )}
+
+              <div className="hidden xl:block">
+                <BrawlButton icon="📖" text="How it works" colorScheme="white" onClick={() => setShowTutorial(true)} />
+              </div>
+
+              <BrawlButton icon="🚀" text="Join Chain" colorScheme="green" isLink={true} to="/join" />
+            </div>
+
+            {/* MOBILE RIGHT: ONLY PRIMARY CTA + COLLAPSIBLE MENU TOGGLE */}
+            <div className="flex md:hidden items-center gap-2 ml-auto">
+              {isAuthLoading ? (
+                <div className="w-5 h-5 border-[3px] border-black border-t-transparent rounded-full animate-spin" />
+              ) : !session ? (
+                <BrawlButton text="Sign In" colorScheme="white" onClick={handleGoogleLogin} />
+              ) : null}
+
+              <BrawlButton
+                icon="🚀"
+                text="Join"
+                colorScheme="green"
+                isLink={true}
+                to="/join"
+                onClick={() => setMobileMenuOpen(false)}
+              />
+
+              <BrawlButton
+                icon={mobileMenuOpen ? '✖' : '☰'}
+                text={mobileMenuOpen ? 'Close' : 'Menu'}
+                colorScheme="dark"
+                onClick={() => setMobileMenuOpen((v) => !v)}
+                badge={pendingRequestsCount}
+              />
+            </div>
+          </div>
+
+          {/* MOBILE COLLAPSIBLE ACTION BAR (Expands cleanly below header) */}
+          {mobileMenuOpen && (
+            <div className="md:hidden border-t-2 border-black bg-[#fdfbf7] px-3 py-3 grid grid-cols-2 gap-2 shadow-[0_6px_0_rgba(0,0,0,0.2)] animate-in slide-in-from-top-2 duration-150">
+              <button
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setShowLeaderboard(true);
+                }}
+                className="flex items-center justify-center gap-1.5 bg-purple-300 border-2 border-black rounded-xl py-2 font-black text-xs uppercase text-black shadow-[2px_2px_0px_#000] cursor-pointer"
+              >
+                🏆 Leaderboard
+              </button>
+              <button
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setShowTutorial(true);
+                }}
+                className="flex items-center justify-center gap-1.5 bg-white border-2 border-black rounded-xl py-2 font-black text-xs uppercase text-black shadow-[2px_2px_0px_#000] cursor-pointer"
+              >
+                📖 How It Works
+              </button>
+
+              {session && (
+                <>
+                  <button
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setShowSettings(true);
+                    }}
+                    className="flex items-center justify-center gap-1.5 bg-cyan-300 border-2 border-black rounded-xl py-2 font-black text-xs uppercase text-black shadow-[2px_2px_0px_#000] cursor-pointer"
+                  >
+                    ⚙️ Settings
+                  </button>
+                  <button
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setShowRequests(true);
+                    }}
+                    className="relative flex items-center justify-center gap-1.5 bg-pink-300 border-2 border-black rounded-xl py-2 font-black text-xs uppercase text-black shadow-[2px_2px_0px_#000] cursor-pointer"
+                  >
+                    🔔 Requests
+                    {pendingRequestsCount > 0 && (
+                      <span className="bg-red-500 text-white border border-black rounded-full px-1.5 text-[10px]">
+                        {pendingRequestsCount}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setShowShopModal(true);
+                    }}
+                    className="flex items-center justify-center gap-1.5 bg-yellow-300 border-2 border-black rounded-xl py-2 font-black text-xs uppercase text-black shadow-[2px_2px_0px_#000] cursor-pointer"
+                  >
+                    🛒 K-Shop
+                  </button>
+                  <button
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      setShowNodeManager(true);
+                    }}
+                    className="flex items-center justify-center gap-1.5 bg-lime-300 border-2 border-black rounded-xl py-2 font-black text-xs uppercase text-black shadow-[2px_2px_0px_#000] cursor-pointer"
+                  >
+                    🧩 My Nodes
+                  </button>
+                  <button
+                    onClick={handleLogout}
+                    className="col-span-2 flex items-center justify-center gap-1.5 bg-slate-800 text-white border-2 border-black rounded-xl py-2 font-black text-xs uppercase shadow-[2px_2px_0px_#000] cursor-pointer"
+                  >
+                    🚪 Logout
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </header>
+
+        {/* MAIN SPLIT WORKSPACE: SIDE-BY-SIDE ON DESKTOP, ONE-TAP SWITCHER ON MOBILE */}
+        <main className="flex-grow relative w-full overflow-hidden flex flex-col md:flex-row">
+          {/* MOBILE TOP VIEW SWITCHER BAR (Easy thumb switch between Global Threads & Live Graph) */}
+          <div className="md:hidden shrink-0 bg-white border-b-2 border-black px-3 py-1.5 flex items-center gap-2 z-30">
+            <button
+              onClick={() => setMobilePane('threads')}
+              className={`flex-1 py-1.5 rounded-xl border-2 border-black font-black text-xs uppercase cursor-pointer transition-all ${
+                mobilePane === 'threads'
+                  ? 'bg-yellow-300 text-black shadow-[2px_2px_0px_#000]'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              📰 Global Threads ({totalConnections})
+            </button>
+            <button
+              onClick={() => setMobilePane('graph')}
+              className={`flex-1 py-1.5 rounded-xl border-2 border-black font-black text-xs uppercase cursor-pointer transition-all ${
+                mobilePane === 'graph'
+                  ? 'bg-cyan-300 text-black shadow-[2px_2px_0px_#000]'
+                  : 'bg-slate-100 text-slate-600'
+              }`}
+            >
+              🗺️ Live Graph ({totalNodes})
+            </button>
+          </div>
+
+          {/* LEFT PANE: GLOBAL THREADS (Open by default on desktop, full pane on mobile when selected) */}
+          <div
+            className={`${
+              mobilePane === 'threads' ? 'flex flex-1 min-h-0' : 'hidden'
+            } ${desktopShowThreads ? 'md:flex md:flex-none md:h-full' : 'md:hidden'}`}
+          >
+            <FeedDrawer
+              isOpen={true}
+              onClose={() => setDesktopShowThreads(false)}
+              nodes={globalGraph.nodes}
+              links={globalGraph.links}
+              commentsByLink={commentsByLink}
+              activeTopic={activeTopic}
+              onSelectTopic={setActiveTopic}
+              onFlyToLink={handleFlyToLink}
+              onFlyToNode={handleFlyToNode}
+              onOpenProfile={(n) => setSelectedNode(n)}
+              onReactLink={handleReactLink}
+              onAddComment={handleAddComment}
+              session={session}
+              onRequireAuth={handleGoogleLogin}
+              focusedThreadKey={focusedThreadKey}
             />
           </div>
 
-          <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2.5 ml-auto">
-            {isAuthLoading ? (
-              <div className="w-5 h-5 border-[3px] border-black border-t-transparent rounded-full animate-spin" />
-            ) : session ? (
-              <>
-                <BrawlButton
-                  icon="⚙️"
-                  text="Settings"
-                  colorScheme="blue"
-                  onClick={() => setShowSettings(true)}
-                  hideTextOnMobile={true}
-                />
-                <BrawlButton
-                  icon="🔔"
-                  text="Requests"
-                  colorScheme="pink"
-                  onClick={() => setShowRequests(true)}
-                  hideTextOnMobile={true}
-                  badge={pendingRequestsCount}
-                />
-                <BrawlButton
-                  icon="🛒"
-                  text="K-Shop"
-                  colorScheme="yellow"
-                  onClick={() => setShowShopModal(true)}
-                  hideTextOnMobile={true}
-                />
-                <BrawlButton
-                  icon="🧩"
-                  text="Nodes"
-                  colorScheme="purple"
-                  onClick={() => setShowNodeManager(true)}
-                  hideTextOnMobile={true}
-                />
-                <BrawlButton
-                  icon="🚪"
-                  text="Logout"
-                  colorScheme="dark"
-                  onClick={handleLogout}
-                  hideTextOnMobile={true}
-                />
-              </>
-            ) : (
-              <BrawlButton text="Sign In" colorScheme="white" onClick={handleGoogleLogin} />
+          {/* RIGHT PANE: LIVE INTERACTIVE GRAPH */}
+          <section
+            className={`${
+              mobilePane === 'graph' ? 'flex flex-1 min-h-0' : 'hidden'
+            } md:flex md:flex-1 relative overflow-hidden flex-col transition-colors duration-500 ${
+              myPrimaryNode?.mapTheme === 'midnight'
+                ? 'bg-[#0f172a]'
+                : myPrimaryNode?.mapTheme === 'galaxy'
+                ? 'bg-[#09090b]'
+                : myPrimaryNode?.mapTheme === 'sakura'
+                ? 'bg-[#fdf2f8]'
+                : 'bg-[#fdfbf7]'
+            }`}
+          >
+            {myPrimaryNode?.mapTheme === 'midnight' && (
+              <div
+                className="absolute inset-0 pointer-events-none"
+                style={{
+                  backgroundImage:
+                    'linear-gradient(#22c55e30 2px, transparent 2px), linear-gradient(90deg, #22c55e30 2px, transparent 2px)',
+                  backgroundSize: '40px 40px',
+                  opacity: 0.8
+                }}
+              />
+            )}
+            {myPrimaryNode?.mapTheme === 'galaxy' && (
+              <div className="absolute inset-0 pointer-events-none overflow-hidden">
+                <div className="absolute w-2 h-2 bg-white rounded-full top-[10%] left-[20%] animate-ping opacity-70" />
+                <div className="absolute w-1.5 h-1.5 bg-purple-400 rounded-full top-[40%] left-[70%] animate-pulse" />
+                <div className="absolute w-3 h-3 bg-pink-400 rounded-full top-[80%] left-[30%] animate-pulse" />
+                <div className="absolute w-1.5 h-1.5 bg-blue-300 rounded-full top-[25%] left-[85%] animate-ping opacity-50" />
+              </div>
+            )}
+            {myPrimaryNode?.mapTheme === 'sakura' && (
+              <div
+                className="absolute inset-0 pointer-events-none"
+                style={{
+                  backgroundImage: 'radial-gradient(#f9a8d4 3px, transparent 0)',
+                  backgroundSize: '40px 40px',
+                  opacity: 0.5
+                }}
+              />
+            )}
+            {(!myPrimaryNode?.mapTheme || myPrimaryNode?.mapTheme === 'classic') && (
+              <div
+                className="absolute inset-0 pointer-events-none"
+                style={{
+                  backgroundImage: 'radial-gradient(#cbd5e1 2px, transparent 0)',
+                  backgroundSize: '30px 30px'
+                }}
+              />
             )}
 
-            <div className="hidden xl:block">
-              <BrawlButton icon="📖" text="How it works" colorScheme="white" onClick={() => setShowTutorial(true)} />
+            <div
+              className="absolute inset-0 z-0"
+              style={{ touchAction: 'none' }}
+              onPointerDownCapture={handleMapInteractionStart}
+              onPointerUpCapture={handleMapInteractionEnd}
+              onPointerCancelCapture={handleMapInteractionEnd}
+            >
+              <KindnessGraph
+                data={globalGraph}
+                onNodeClick={handleNodeClick}
+                onLinkClick={handleLinkClick}
+                onBackgroundClick={handleBackgroundClick}
+                focusTarget={focusTarget}
+                activeTopic={activeTopic}
+                highlightedNodeId={nodeMenu?.node?.id || selectedNode?.id || null}
+              />
             </div>
 
-            <BrawlButton icon="🚀" text="Join Chain" colorScheme="green" isLink={true} to="/join" />
-          </div>
-        </nav>
+            <Routes>
+              <Route
+                path="/"
+                element={
+                  <div className="absolute inset-0 z-10 pointer-events-none flex flex-col justify-between p-3 pb-4 sm:p-5 overflow-hidden">
+                    {/* TOP HUD */}
+                    <div
+                      id="ui-top"
+                      className="flex flex-wrap items-start justify-between gap-2 pointer-events-none select-none transition-all duration-300"
+                    >
+                      <div className="flex flex-col items-start gap-2">
+                        <div className="bg-white border-2 sm:border-3 border-black px-2.5 py-1 rounded-xl shadow-[3px_3px_0px_#000] font-black text-[9px] sm:text-xs flex items-center gap-1.5 w-max text-black">
+                          <span className="relative flex h-2 w-2 sm:h-2.5 sm:w-2.5">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75" />
+                            <span className="relative inline-flex rounded-full h-full w-full bg-green-500" />
+                          </span>
+                          GLOBAL NETWORK LIVE
+                        </div>
 
-        <main
-          className={`flex-grow relative w-full overflow-hidden flex flex-col transition-colors duration-500 ${
-            myPrimaryNode?.mapTheme === 'midnight'
-              ? 'bg-[#0f172a]'
-              : myPrimaryNode?.mapTheme === 'galaxy'
-              ? 'bg-[#09090b]'
-              : myPrimaryNode?.mapTheme === 'sakura'
-              ? 'bg-[#fdf2f8]'
-              : 'bg-[#fdfbf7]'
-          }`}
-        >
-          {myPrimaryNode?.mapTheme === 'midnight' && (
-            <div
-              className="absolute inset-0 pointer-events-none"
-              style={{
-                backgroundImage:
-                  'linear-gradient(#22c55e30 2px, transparent 2px), linear-gradient(90deg, #22c55e30 2px, transparent 2px)',
-                backgroundSize: '40px 40px',
-                opacity: 0.8
-              }}
-            />
-          )}
-          {myPrimaryNode?.mapTheme === 'galaxy' && (
-            <div className="absolute inset-0 pointer-events-none overflow-hidden">
-              <div className="absolute w-2 h-2 bg-white rounded-full top-[10%] left-[20%] animate-ping opacity-70" />
-              <div className="absolute w-1.5 h-1.5 bg-purple-400 rounded-full top-[40%] left-[70%] animate-pulse" />
-              <div className="absolute w-3 h-3 bg-pink-400 rounded-full top-[80%] left-[30%] animate-pulse" />
-              <div className="absolute w-1.5 h-1.5 bg-blue-300 rounded-full top-[25%] left-[85%] animate-ping opacity-50" />
-            </div>
-          )}
-          {myPrimaryNode?.mapTheme === 'sakura' && (
-            <div
-              className="absolute inset-0 pointer-events-none"
-              style={{
-                backgroundImage: 'radial-gradient(#f9a8d4 3px, transparent 0)',
-                backgroundSize: '40px 40px',
-                opacity: 0.5
-              }}
-            />
-          )}
-          {(!myPrimaryNode?.mapTheme || myPrimaryNode?.mapTheme === 'classic') && (
-            <div
-              className="absolute inset-0 pointer-events-none"
-              style={{
-                backgroundImage: 'radial-gradient(#cbd5e1 2px, transparent 0)',
-                backgroundSize: '30px 30px'
-              }}
-            />
-          )}
-
-          {/* LIVE GRAPH CANVAS */}
-          <div
-            className="absolute inset-0 z-0"
-            style={{ touchAction: 'none' }}
-            onPointerDownCapture={handleMapInteractionStart}
-            onPointerUpCapture={handleMapInteractionEnd}
-            onPointerCancelCapture={handleMapInteractionEnd}
-          >
-            <KindnessGraph
-              data={globalGraph}
-              onNodeClick={handleNodeClick}
-              onLinkClick={handleLinkClick}
-              onBackgroundClick={handleBackgroundClick}
-              focusTarget={focusTarget}
-              activeTopic={activeTopic}
-              highlightedNodeId={nodeMenu?.node?.id || selectedNode?.id || null}
-            />
-          </div>
-
-          <Routes>
-            <Route
-              path="/"
-              element={
-                <div className="absolute inset-0 z-10 pointer-events-none flex flex-col justify-between p-3 pb-6 sm:p-5 lg:p-6 overflow-hidden">
-                  {/* TOP HUD */}
-                  <div
-                    id="ui-top"
-                    className="flex flex-wrap items-start justify-between gap-2 pointer-events-none select-none transition-all duration-300"
-                  >
-                    <div className="flex flex-col items-start gap-2">
-                      <div className="bg-white border-2 sm:border-4 border-black px-2.5 py-1 sm:px-3.5 sm:py-1.5 rounded-xl shadow-[3px_3px_0px_#000] font-black text-[9px] sm:text-xs flex items-center gap-1.5 w-max">
-                        <span className="relative flex h-2 w-2 sm:h-2.5 sm:w-2.5">
-                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75" />
-                          <span className="relative inline-flex rounded-full h-full w-full bg-green-500" />
-                        </span>
-                        GLOBAL NETWORK LIVE
+                        <div className="flex items-center gap-2 pointer-events-auto">
+                          <button
+                            onClick={handleManualRefresh}
+                            className="bg-blue-500 hover:bg-blue-400 text-white border-2 sm:border-3 border-black rounded-xl w-9 h-9 flex items-center justify-center shadow-[3px_3px_0px_#000] cursor-pointer active:scale-95"
+                            title="Refresh & Recenter Map"
+                          >
+                            🔄
+                          </button>
+                          <button
+                            onClick={() => setShowQuestModal(true)}
+                            className="bg-yellow-400 hover:bg-yellow-300 border-2 sm:border-3 border-black rounded-xl w-9 h-9 flex items-center justify-center shadow-[3px_3px_0px_#000] cursor-pointer active:scale-95 relative text-black"
+                            title="Today's Daily Quest"
+                          >
+                            <span>📜</span>
+                            <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 rounded-full border border-black" />
+                          </button>
+                          {!desktopShowThreads && (
+                            <button
+                              onClick={() => setDesktopShowThreads(true)}
+                              className="hidden md:flex bg-yellow-300 hover:bg-yellow-200 text-black border-2 sm:border-3 border-black rounded-xl px-2.5 h-9 items-center gap-1 font-black text-xs uppercase shadow-[3px_3px_0px_#000] cursor-pointer"
+                            >
+                              📰 Show Threads
+                            </button>
+                          )}
+                        </div>
                       </div>
 
-                      <div className="flex items-center gap-2 pointer-events-auto">
-                        <button
-                          onClick={handleManualRefresh}
-                          className="bg-blue-500 hover:bg-blue-400 text-white border-2 sm:border-3 border-black rounded-xl w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center shadow-[3px_3px_0px_#000] cursor-pointer active:scale-95"
-                          title="Refresh & Recenter Map"
-                        >
-                          🔄
-                        </button>
-                        <button
-                          onClick={() => setShowQuestModal(true)}
-                          className="bg-yellow-400 hover:bg-yellow-300 border-2 sm:border-3 border-black rounded-xl w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center shadow-[3px_3px_0px_#000] cursor-pointer active:scale-95 relative"
-                          title="Today's Daily Quest"
-                        >
-                          <span>📜</span>
-                          <span className="absolute -top-1 -right-1 w-2.5 h-2.5 bg-red-500 rounded-full border border-black" />
-                        </button>
-                        <button
-                          onClick={() => setShowTutorial(true)}
-                          className="xl:hidden bg-white hover:bg-slate-100 border-2 sm:border-3 border-black rounded-xl w-9 h-9 sm:w-10 sm:h-10 flex items-center justify-center shadow-[3px_3px_0px_#000] cursor-pointer active:scale-95"
-                          title="How It Works"
-                        >
-                          📖
-                        </button>
+                      <div className="flex flex-col items-end gap-2 pointer-events-auto max-w-[195px] sm:max-w-xs w-full">
+                        <div className="relative w-full">
+                          <input
+                            type="text"
+                            value={quickSearch}
+                            onChange={(e) => {
+                              setQuickSearch(e.target.value);
+                              setShowSearchDropdown(true);
+                            }}
+                            onFocus={() => setShowSearchDropdown(true)}
+                            onBlur={() => setTimeout(() => setShowSearchDropdown(false), 140)}
+                            placeholder="🔍 Jump to K-Tag..."
+                            className="w-full bg-white/95 text-slate-900 border-2 sm:border-3 border-black rounded-xl px-3 py-1.5 text-xs font-black uppercase shadow-[3px_3px_0px_#000] outline-none focus:bg-cyan-50"
+                          />
+                          {showSearchDropdown && searchMatches.length > 0 && (
+                            <div className="absolute right-0 top-full mt-1 w-full bg-white text-black border-3 border-black rounded-xl shadow-[4px_4px_0px_#000] overflow-hidden z-50">
+                              {searchMatches.map((m) => (
+                                <button
+                                  key={m.id}
+                                  onMouseDown={() => {
+                                    handleFlyToNode(m.id);
+                                    setQuickSearch('');
+                                    setShowSearchDropdown(false);
+                                  }}
+                                  className="w-full text-left px-3 py-2 text-xs font-black uppercase border-b border-black/15 last:border-b-0 hover:bg-yellow-200 flex items-center justify-between cursor-pointer"
+                                >
+                                  <span className="truncate">{m.id}</span>
+                                  <span className="text-[10px] text-slate-500">#{m.rank}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {activeTopic !== 'all' && (
+                          <button
+                            onClick={() => setActiveTopic('all')}
+                            className="bg-yellow-300 text-black border-2 border-black rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase shadow-[2px_2px_0px_#000] cursor-pointer"
+                          >
+                            Filter: {TOPICS.find((t) => t.id === activeTopic)?.label} ✖
+                          </button>
+                        )}
                       </div>
                     </div>
 
-                    {/* RIGHT TOP: QUICK GRAPH SEARCH + TOPIC FILTER */}
-                    <div className="flex flex-col items-end gap-2 pointer-events-auto max-w-[210px] sm:max-w-xs w-full">
-                      <div className="relative w-full">
-                        <input
-                          type="text"
-                          value={quickSearch}
-                          onChange={(e) => {
-                            setQuickSearch(e.target.value);
-                            setShowSearchDropdown(true);
-                          }}
-                          onFocus={() => setShowSearchDropdown(true)}
-                          onBlur={() => setTimeout(() => setShowSearchDropdown(false), 140)}
-                          placeholder="🔍 Jump to K-Tag..."
-                          className="w-full bg-white/95 border-2 sm:border-3 border-black rounded-xl px-3 py-1.5 text-xs font-black uppercase shadow-[3px_3px_0px_#000] outline-none focus:bg-cyan-50"
-                        />
-                        {showSearchDropdown && searchMatches.length > 0 && (
-                          <div className="absolute right-0 top-full mt-1 w-full bg-white border-3 border-black rounded-xl shadow-[4px_4px_0px_#000] overflow-hidden z-50">
-                            {searchMatches.map((m) => (
-                              <button
-                                key={m.id}
-                                onMouseDown={() => {
-                                  handleFlyToNode(m.id);
-                                  setQuickSearch('');
-                                  setShowSearchDropdown(false);
-                                }}
-                                className="w-full text-left px-3 py-2 text-xs font-black uppercase border-b border-black/15 last:border-b-0 hover:bg-yellow-200 flex items-center justify-between cursor-pointer"
-                              >
-                                <span className="truncate">{m.id}</span>
-                                <span className="text-[10px] text-slate-500">#{m.rank}</span>
-                              </button>
-                            ))}
+                    {/* BOTTOM HUD */}
+                    <div
+                      id="ui-bottom"
+                      className="flex flex-row justify-between items-end gap-2 sm:gap-4 pointer-events-none w-full transition-all duration-300"
+                    >
+                      <div className="flex flex-col items-start gap-1.5 w-auto pointer-events-none select-none">
+                        {session && myPrimaryNode ? (
+                          <>
+                            <button
+                              onClick={() => setShowLeaderboard(true)}
+                              className="pointer-events-auto bg-yellow-300 hover:bg-yellow-200 border-2 sm:border-3 border-black rounded-full px-2.5 py-0.5 sm:px-3 sm:py-1 w-max shadow-[3px_3px_0px_#000] cursor-pointer"
+                            >
+                              <span className="font-black text-black text-[10px] sm:text-xs uppercase tracking-wider">
+                                🏆 #{myRankNumber} • {myRank}
+                              </span>
+                            </button>
+                            <div className="flex flex-wrap gap-1.5 w-max">
+                              <div className="bg-lime-300 border-2 sm:border-3 border-black rounded-xl px-2 py-1 shadow-[3px_3px_0px_#000]">
+                                <span className="font-black text-black text-[10px] sm:text-xs uppercase flex items-center gap-1">
+                                  🤝 <span className="bg-white border border-black rounded px-1.5">{myHelpedCount}</span>
+                                </span>
+                              </div>
+                              <div className="bg-cyan-300 border-2 sm:border-3 border-black rounded-xl px-2 py-1 shadow-[3px_3px_0px_#000]">
+                                <span className="font-black text-black text-[10px] sm:text-xs uppercase flex items-center gap-1">
+                                  💖 <span className="bg-white border border-black rounded px-1.5">{myHelpedByCount}</span>
+                                </span>
+                              </div>
+                            </div>
+                          </>
+                        ) : (
+                          <div className="bg-white/95 backdrop-blur-md border-2 sm:border-3 border-black rounded-2xl p-2.5 sm:p-3.5 shadow-[5px_5px_0px_#000] max-w-[210px] sm:max-w-xs text-black">
+                            <h1 className="text-sm sm:text-lg font-black leading-tight">
+                              The Kindness <span className="text-pink-600">Chain Graph.</span>
+                            </h1>
+                            <p className="text-slate-700 text-[10px] sm:text-xs font-bold mt-1">
+                              Tap any node or arrow to read stories &amp; photos, or reply in Global Threads!
+                            </p>
                           </div>
                         )}
                       </div>
 
-                      {activeTopic !== 'all' && (
-                        <button
-                          onClick={() => setActiveTopic('all')}
-                          className="bg-yellow-300 border-2 border-black rounded-full px-2.5 py-0.5 text-[10px] font-black uppercase shadow-[2px_2px_0px_#000] cursor-pointer"
-                        >
-                          Filter: {TOPICS.find((t) => t.id === activeTopic)?.label} ✖
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* BOTTOM HUD */}
-                  <div
-                    id="ui-bottom"
-                    className="flex flex-row justify-between items-end gap-2 sm:gap-6 pointer-events-none w-full transition-all duration-300"
-                  >
-                    <div className="flex flex-col items-start gap-1.5 sm:gap-2 w-auto pointer-events-none select-none">
-                      {session && myPrimaryNode ? (
-                        <>
-                          <button
-                            onClick={() => setShowLeaderboard(true)}
-                            className="pointer-events-auto bg-yellow-300 hover:bg-yellow-200 border-2 sm:border-4 border-black rounded-full px-2.5 py-0.5 sm:px-3.5 sm:py-1 w-max shadow-[3px_3px_0px_#000] cursor-pointer"
+                      <div className="flex flex-col items-end gap-2 w-auto pointer-events-none select-none z-10">
+                        {session && myPrimaryNode && (
+                          <div
+                            onClick={() => setShowQRModal(true)}
+                            className="pointer-events-auto bg-yellow-400 hover:bg-yellow-300 border-2 sm:border-3 border-black rounded-2xl p-1.5 sm:p-2 shadow-[4px_4px_0px_#000] inline-flex items-center gap-2 cursor-pointer text-black"
                           >
-                            <span className="font-black text-black text-[10px] sm:text-xs uppercase tracking-wider">
-                              🏆 Rank #{myRankNumber} • {myRank}
-                            </span>
-                          </button>
-                          <div className="flex flex-wrap gap-1.5 sm:gap-2 w-max">
-                            <div className="bg-lime-300 border-2 sm:border-3 border-black rounded-xl px-2.5 py-1 shadow-[3px_3px_0px_#000]">
-                              <span className="font-black text-black text-[10px] sm:text-xs uppercase flex items-center gap-1.5">
-                                🤝 Helped <span className="bg-white border border-black rounded px-1.5">{myHelpedCount}</span>
-                              </span>
+                            <div className="bg-black text-white p-1.5 rounded-xl flex items-center justify-center">
+                              <span className="text-base sm:text-xl">⚡</span>
                             </div>
-                            <div className="bg-cyan-300 border-2 sm:border-3 border-black rounded-xl px-2.5 py-1 shadow-[3px_3px_0px_#000]">
-                              <span className="font-black text-black text-[10px] sm:text-xs uppercase flex items-center gap-1.5">
-                                💖 Helped by <span className="bg-white border border-black rounded px-1.5">{myHelpedByCount}</span>
+                            <div className="flex flex-col text-left pr-1">
+                              <span className="font-black uppercase text-[11px] sm:text-sm leading-none">
+                                Quick Connect
+                              </span>
+                              <span className="text-[8px] sm:text-[10px] font-black text-slate-800 uppercase mt-0.5 bg-white/80 px-1.5 py-0.5 rounded border border-black w-max">
+                                QR 📷
                               </span>
                             </div>
                           </div>
-                        </>
-                      ) : (
-                        <div className="bg-white/95 backdrop-blur-md border-2 sm:border-4 border-black rounded-2xl p-3 sm:p-4 shadow-[6px_6px_0px_#000] max-w-[230px] sm:max-w-sm">
-                          <h1 className="text-lg sm:text-2xl font-black leading-tight text-black">
-                            The Kindness <span className="text-pink-600">Chain Graph.</span>
-                          </h1>
-                          <p className="text-slate-700 text-[10px] sm:text-xs font-bold mt-1">
-                            Tap any node or arrow to read stories, open <b>📰 Feed</b> to reply like Reddit, or sign in to start your chain!
-                          </p>
-                        </div>
-                      )}
-                    </div>
+                        )}
 
-                    <div className="flex flex-col items-end gap-2 w-auto pointer-events-none select-none z-10">
-                      {session && myPrimaryNode && (
-                        <div
-                          onClick={() => setShowQRModal(true)}
-                          className="pointer-events-auto bg-yellow-400 hover:bg-yellow-300 border-2 sm:border-4 border-black rounded-2xl p-1.5 sm:p-2.5 shadow-[4px_4px_0px_#000] inline-flex items-center gap-2 cursor-pointer transition-transform hover:-translate-y-0.5"
-                        >
-                          <div className="bg-black text-white p-1.5 sm:p-2 rounded-xl flex items-center justify-center">
-                            <span className="text-base sm:text-2xl">⚡</span>
+                        <div className="bg-white/95 border-2 sm:border-3 border-black rounded-xl p-1 sm:p-1.5 shadow-[4px_4px_0px_#000] flex gap-1.5 w-max text-black">
+                          <div className="bg-slate-100 border border-black rounded-lg px-2 py-1 text-center min-w-[40px]">
+                            <p className="text-xs sm:text-sm font-black leading-none">{totalNodes}</p>
+                            <p className="text-[8px] font-black uppercase text-slate-600 mt-0.5">Nodes</p>
                           </div>
-                          <div className="flex flex-col text-left pr-1">
-                            <span className="font-black text-black uppercase text-xs sm:text-base leading-none">
-                              Quick Connect
-                            </span>
-                            <span className="text-[8px] sm:text-[10px] font-black text-slate-800 uppercase mt-0.5 bg-white/80 px-1.5 py-0.5 rounded border border-black w-max">
-                              Scan / Show QR 📷
-                            </span>
+                          <div className="bg-slate-100 border border-black rounded-lg px-2 py-1 text-center min-w-[40px]">
+                            <p className="text-xs sm:text-sm font-black leading-none">{totalConnections}</p>
+                            <p className="text-[8px] font-black uppercase text-slate-600 mt-0.5">Stories</p>
                           </div>
-                        </div>
-                      )}
-
-                      <div className="bg-white/90 backdrop-blur-md border-2 sm:border-3 border-black rounded-xl p-1.5 sm:p-2 shadow-[4px_4px_0px_#000] flex gap-1.5 sm:gap-2 w-max">
-                        <div className="bg-slate-100 border border-black rounded-lg px-2 py-1 text-center min-w-[44px]">
-                          <p className="text-xs sm:text-base font-black leading-none">{totalNodes}</p>
-                          <p className="text-[8px] font-black uppercase text-slate-600 mt-0.5">Nodes</p>
-                        </div>
-                        <div className="bg-slate-100 border border-black rounded-lg px-2 py-1 text-center min-w-[44px]">
-                          <p className="text-xs sm:text-base font-black leading-none">{totalConnections}</p>
-                          <p className="text-[8px] font-black uppercase text-slate-600 mt-0.5">Stories</p>
-                        </div>
-                        <div className="bg-slate-100 border border-black rounded-lg px-2 py-1 text-center min-w-[44px]">
-                          <p className="text-xs sm:text-base font-black leading-none">{activeChainsCount}</p>
-                          <p className="text-[8px] font-black uppercase text-slate-600 mt-0.5">Origins</p>
+                          <div className="bg-slate-100 border border-black rounded-lg px-2 py-1 text-center min-w-[40px]">
+                            <p className="text-xs sm:text-sm font-black leading-none">{activeChainsCount}</p>
+                            <p className="text-[8px] font-black uppercase text-slate-600 mt-0.5">Origins</p>
+                          </div>
                         </div>
                       </div>
                     </div>
                   </div>
-                </div>
-              }
-            />
+                }
+              />
+            </Routes>
+          </section>
+
+          {/* FULL-SCREEN /join OVERLAY ROUTE (renders cleanly above split view!) */}
+          <Routes>
             <Route
               path="/join"
               element={
-                <div className="relative z-20 w-full h-full overflow-y-auto pointer-events-auto flex items-start justify-center pt-6 pb-20 bg-white/50 backdrop-blur-sm">
+                <div className="fixed inset-0 top-[56px] sm:top-[68px] z-30 w-full overflow-y-auto pointer-events-auto flex items-start justify-center pt-6 pb-20 bg-white/85 backdrop-blur-md">
                   <LogKindnessForm
                     session={session}
                     isAuthLoading={isAuthLoading}
@@ -1683,6 +1847,7 @@ function App() {
                 </div>
               }
             />
+            <Route path="*" element={null} />
           </Routes>
         </main>
       </div>

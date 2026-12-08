@@ -2,7 +2,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { Scanner } from '@yudiel/react-qr-scanner';
 import { supabase } from '../supabaseClient';
-import { TOPICS, sanitizeSocialUrl, formatRelativeTime } from '../constants';
+import { TOPICS, sanitizeSocialUrl, formatRelativeTime, uploadDeedPhoto } from '../constants';
 
 const SOCIAL_FIELDS = [
   { key: 'instagram', label: 'Instagram', icon: '📸', bg: 'bg-pink-50' },
@@ -523,6 +523,13 @@ export function NodeDetailsModal({ node, links = [], onClose, onFlyToLink }) {
                       <p className="text-xs font-bold text-slate-700 leading-snug">
                         {l.comment || 'Passed kindness forward.'}
                       </p>
+                      {l.imageUrl && (
+                        <img
+                          src={l.imageUrl}
+                          alt="Kindness deed"
+                          className="mt-2 w-full max-h-40 object-cover rounded-xl border-2 border-black"
+                        />
+                      )}
                       {onFlyToLink && (
                         <button
                           onClick={() => {
@@ -972,6 +979,8 @@ export function QuickQRModal({ myPrimaryNode, onClose, onRefreshGraph }) {
   const [relation, setRelation] = useState('they_helped_me');
   const [topic, setTopic] = useState('random-act');
   const [comment, setComment] = useState('');
+  const [imageUrl, setImageUrl] = useState('');
+  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [msg, setMsg] = useState('');
 
@@ -1007,7 +1016,8 @@ export function QuickQRModal({ myPrimaryNode, onClose, onRefreshGraph }) {
         p_color: '#000000',
         p_comment: comment,
         p_is_quest: false,
-        p_topic: topic
+        p_topic: topic,
+        p_image_url: imageUrl
       });
       if (error) throw error;
 
@@ -1150,12 +1160,42 @@ export function QuickQRModal({ myPrimaryNode, onClose, onRefreshGraph }) {
               className="w-full bg-white border-2 border-black rounded-xl p-3 font-bold text-xs focus:outline-none focus:bg-pink-50 resize-none"
             />
 
+            <div className="flex items-center justify-between gap-2 bg-slate-50 border-2 border-dashed border-black rounded-xl p-2">
+              <span className="text-[10px] font-black uppercase">📸 Photo (Optional)</span>
+              <label className="bg-yellow-300 border-2 border-black rounded-lg px-2.5 py-1 text-[10px] font-black uppercase cursor-pointer">
+                {isUploadingPhoto ? 'Uploading...' : imageUrl ? 'Change' : 'Upload'}
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  disabled={isUploadingPhoto}
+                  onChange={async (ev) => {
+                    const file = ev.target.files?.[0];
+                    if (!file) return;
+                    setIsUploadingPhoto(true);
+                    setMsg('');
+                    try {
+                      const url = await uploadDeedPhoto(supabase, file, myPrimaryNode?.user_id || myPrimaryNode?.id);
+                      setImageUrl(url);
+                    } catch (err) {
+                      setMsg(`⚠️ Photo upload failed: ${err.message}`);
+                    } finally {
+                      setIsUploadingPhoto(false);
+                    }
+                  }}
+                />
+              </label>
+            </div>
+            {imageUrl && (
+              <img src={imageUrl} alt="Preview" className="w-full max-h-32 object-cover rounded-xl border-2 border-black" />
+            )}
+
             <button
               onClick={handleSubmit}
-              disabled={isLoading}
+              disabled={isLoading || isUploadingPhoto}
               className="w-full bg-lime-400 hover:bg-lime-300 text-black text-lg font-black py-3 rounded-xl border-4 border-black shadow-[4px_4px_0px_#000] uppercase tracking-widest cursor-pointer"
             >
-              {isLoading ? 'Linking...' : 'Log It 🚀'}
+              {isLoading ? 'Linking...' : isUploadingPhoto ? 'Uploading...' : 'Log It 🚀'}
             </button>
             <button onClick={() => setMode('select')} className="text-[10px] font-black uppercase underline text-center cursor-pointer">
               Reset / Go Back

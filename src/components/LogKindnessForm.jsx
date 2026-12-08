@@ -2,7 +2,7 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../supabaseClient';
-import { TODAYS_QUEST, TOPICS } from '../constants';
+import { TODAYS_QUEST, TOPICS, uploadDeedPhoto } from '../constants';
 
 export default function LogKindnessForm({ session, isAuthLoading, onSignIn, onRefreshGraph, onFlyToLink }) {
   const navigate = useNavigate();
@@ -12,6 +12,8 @@ export default function LogKindnessForm({ session, isAuthLoading, onSignIn, onRe
   const [targetPin, setTargetPin] = useState('');
   const [topic, setTopic] = useState('random-act');
   const [deedComment, setDeedComment] = useState('');
+  const [imageUrl, setImageUrl] = useState('');
+  const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const [completedQuest, setCompletedQuest] = useState(false);
 
   const [myId, setMyId] = useState('');
@@ -130,7 +132,8 @@ export default function LogKindnessForm({ session, isAuthLoading, onSignIn, onRe
           p_color: '#000000',
           p_comment: deedComment.trim(),
           p_is_quest: completedQuest,
-          p_topic: completedQuest ? 'daily-quest' : topic
+          p_topic: completedQuest ? 'daily-quest' : topic,
+          p_image_url: imageUrl
         });
         if (rpcErr) throw rpcErr;
 
@@ -149,7 +152,8 @@ export default function LogKindnessForm({ session, isAuthLoading, onSignIn, onRe
           p_color: '#000000',
           p_comment: deedComment.trim(),
           p_is_quest: completedQuest,
-          p_topic: completedQuest ? 'daily-quest' : topic
+          p_topic: completedQuest ? 'daily-quest' : topic,
+          p_image_url: imageUrl
         });
         if (rpcErr) throw rpcErr;
         if (onRefreshGraph) await onRefreshGraph();
@@ -368,12 +372,58 @@ export default function LogKindnessForm({ session, isAuthLoading, onSignIn, onRe
             className="w-full border-4 border-black rounded-2xl p-3.5 font-bold bg-slate-50 focus:bg-white resize-none outline-none text-sm"
           />
 
+          {/* Photo Attachment */}
+          <div className="bg-slate-50 border-3 border-black border-dashed rounded-2xl p-3 flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-xs font-black uppercase">📸 Share a Photo (Optional)</span>
+              <label className="bg-yellow-300 hover:bg-yellow-200 border-2 border-black rounded-lg px-3 py-1 text-[11px] font-black uppercase cursor-pointer shadow-[2px_2px_0px_#000]">
+                {isUploadingPhoto ? 'Uploading...' : imageUrl ? 'Change Photo' : 'Upload Photo'}
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  disabled={isUploadingPhoto}
+                  onChange={async (ev) => {
+                    const file = ev.target.files?.[0];
+                    if (!file) return;
+                    setIsUploadingPhoto(true);
+                    setErrorMsg('');
+                    try {
+                      const url = await uploadDeedPhoto(supabase, file, session?.user?.id);
+                      setImageUrl(url);
+                    } catch (err) {
+                      setErrorMsg(`⚠️ Photo upload failed: ${err.message}`);
+                    } finally {
+                      setIsUploadingPhoto(false);
+                    }
+                  }}
+                />
+              </label>
+            </div>
+            {imageUrl && (
+              <div className="relative w-full">
+                <img
+                  src={imageUrl}
+                  alt="Deed attachment preview"
+                  className="w-full max-h-48 object-cover rounded-xl border-2 border-black"
+                />
+                <button
+                  type="button"
+                  onClick={() => setImageUrl('')}
+                  className="absolute top-2 right-2 bg-red-500 text-white border-2 border-black rounded-full w-7 h-7 font-black text-xs cursor-pointer"
+                >
+                  ✖
+                </button>
+              </div>
+            )}
+          </div>
+
           <button
             type="submit"
-            disabled={isLoading}
+            disabled={isLoading || isUploadingPhoto}
             className="bg-lime-400 hover:bg-lime-300 text-black text-xl font-black py-3.5 rounded-2xl border-4 border-black shadow-[6px_6px_0px_#000] active:translate-y-1 transition-all uppercase tracking-widest cursor-pointer"
           >
-            {isLoading ? 'Linking...' : 'Log It to the Map! ⚡'}
+            {isLoading ? 'Linking...' : isUploadingPhoto ? 'Uploading Photo...' : 'Log It to the Map! ⚡'}
           </button>
         </form>
       </div>

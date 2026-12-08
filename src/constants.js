@@ -103,3 +103,18 @@ export function formatRelativeTime(isoString) {
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
   return `${Math.floor(diffSec / 86400)}d ago`;
 }
+
+export async function uploadDeedPhoto(supabaseClient, file, userId) {
+  if (!file) return '';
+  if (file.size > 5 * 1024 * 1024) {
+    throw new Error('Image must be under 5 MB.');
+  }
+  const ext = (file.name.split('.').pop() || 'jpg').toLowerCase();
+  const filePath = `${userId || 'anon'}/${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}`;
+  const { error: uploadError } = await supabaseClient.storage
+    .from('deeds')
+    .upload(filePath, file, { upsert: true });
+  if (uploadError) throw uploadError;
+  const { data } = supabaseClient.storage.from('deeds').getPublicUrl(filePath);
+  return data?.publicUrl || '';
+}
